@@ -15,37 +15,89 @@ load_dotenv()
 WORKSPACES_DIR = Path("./workspaces")
 WORKSPACES_DIR.mkdir(exist_ok=True)
 
+SESSION_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+class PathTraversalError(ValueError):
+    """Raised when a path escapes the allowed workspace directory."""
+
+
+class InvalidSessionIdError(PathTraversalError):
+    """Raised when a session_id contains disallowed characters."""
+
+
+def validate_session_id(session_id: str) -> str:
+    """Allow only safe session identifiers matching ^[a-zA-Z0-9_-]+$."""
+    if not isinstance(session_id, str) or not SESSION_ID_PATTERN.fullmatch(session_id):
+        raise InvalidSessionIdError(
+            "Invalid session_id. Only alphanumeric characters, hyphens, and underscores are allowed."
+        )
+    return session_id
+
+
+def resolve_safe_path(base_dir: Path, target: str, allow_base: bool = False) -> Path:
+    """Resolve target relative to base_dir and guarantee it stays within base_dir."""
+    if not isinstance(target, str) or not target or "\x00" in target:
+        raise PathTraversalError("Invalid file path.")
+
+    if target.startswith(("/", "\\")) or Path(target).is_absolute():
+        raise PathTraversalError("Absolute paths are not allowed.")
+
+    normalized = target.replace("\\", "/")
+    if Path(normalized).is_absolute():
+        raise PathTraversalError("Absolute paths are not allowed.")
+
+    resolved_base = base_dir.resolve()
+    resolved_target = (resolved_base / normalized).resolve()
+
+    if not resolved_target.is_relative_to(resolved_base):
+        raise PathTraversalError("Path traversal detected.")
+    if not allow_base and resolved_target == resolved_base:
+        raise PathTraversalError("Target path must point inside the base directory.")
+
+    return resolved_target
+
 
 class WorkspaceManager:
     """Manages file storage and directory isolation per user session."""
     
-    def __init__(self, session_id: str = "default_session"):
-        self.session_id = session_id
-        self.workspace_path = WORKSPACES_DIR / session_id
-        self.workspace_path.mkdir(parents=True, exist_ok=True)
+    def __init__(self, session_id: str = "default_session", create: bool = True):
+        self.session_id = validate_session_id(session_id)
+        self.workspace_path = resolve_safe_path(WORKSPACES_DIR, self.session_id)
+        if create:
+            self.workspace_path.mkdir(parents=True, exist_ok=True)
 
     def write_file(self, relative_path: str, content: str) -> str:
-        file_path = self.workspace_path / relative_path
+        file_path = resolve_safe_path(self.workspace_path, relative_path)
+        resolved_base = self.workspace_path.resolve()
+        if not file_path.resolve().is_relative_to(resolved_base):
+            raise PathTraversalError("Path traversal detected.")
+        self.workspace_path.mkdir(parents=True, exist_ok=True)
         file_path.parent.mkdir(parents=True, exist_ok=True)
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(content)
         return f"Successfully written '{relative_path}' to workspace."
 
     def read_file(self, relative_path: str) -> str:
-        file_path = self.workspace_path / relative_path
+        file_path = resolve_safe_path(self.workspace_path, relative_path)
         if not file_path.exists():
-            file_path = WORKSPACES_DIR / relative_path
-            if not file_path.exists():
-                raise FileNotFoundError(f"File '{relative_path}' not found.")
+            raise FileNotFoundError(f"File '{relative_path}' not found.")
+        if file_path.is_dir():
+            raise IsADirectoryError(f"Path '{relative_path}' is a directory.")
         with open(file_path, "r", encoding="utf-8") as f:
             return f.read()
 
     def list_files(self) -> List[str]:
+        if not self.workspace_path.exists():
+            return []
+        resolved_base = self.workspace_path.resolve()
         files = []
-        for root, _, filenames in os.walk(self.workspace_path):
+        for root, _, filenames in os.walk(resolved_base, followlinks=False):
             for filename in filenames:
-                rel_path = os.path.relpath(os.path.join(root, filename), self.workspace_path)
-                files.append(rel_path)
+                full_path = Path(root, filename)
+                if full_path.resolve().is_relative_to(resolved_base):
+                    rel_path = os.path.relpath(full_path, resolved_base)
+                    files.append(rel_path)
         return files
 
 
